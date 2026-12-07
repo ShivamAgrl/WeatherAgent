@@ -68,8 +68,19 @@ function textOf(message: Anthropic.Message): string {
         .trim();
 }
 
+// Caches the conversation so far, so each step only pays full price for what's new since the last request.
+// Marks a copy of the last message: history itself stays unmarked, so markers never pile up past the 4-breakpoint limit.
+function withCacheMarker(history: Anthropic.MessageParam[]): Anthropic.MessageParam[] {
+    const last = history[history.length - 1];
+    const blocks: Anthropic.ContentBlockParam[] =
+        typeof last.content === "string" ? [{ type: "text", text: last.content }] : last.content;
+    const marked = blocks.map((b, i) =>
+        i === blocks.length - 1 ? ({ ...b, cache_control: { type: "ephemeral" } } as Anthropic.ContentBlockParam) : b,
+    );
+    return [...history.slice(0, -1), { ...last, content: marked }];
+}
+
 export async function runAgent(sessionId: string, userMessage: string): Promise<string> {
-    debugger;
     if (busy.has(sessionId)) throw new AgentBusyError("A request for this session is already in progress.");
     busy.add(sessionId);
 
@@ -83,9 +94,10 @@ export async function runAgent(sessionId: string, userMessage: string): Promise<
             const res = await client.messages.create({
                 model: MODEL,
                 max_tokens: 16000,
-                system: SYSTEM_PROMPT,
+                // Tools + system prompt never change, so mark them as a fixed cache point shared by every session.
+                system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
                 tools,
-                messages: history,
+                messages: withCacheMarker(history),
             });
             history.push({ role: "assistant", content: res.content });
 
