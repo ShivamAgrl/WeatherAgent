@@ -157,6 +157,26 @@ Clears that session's history. Always returns `{ "ok": true }`.
 - JSON request body up to 16 KB
 - Message up to 2,000 characters
 
+## Logging
+
+The backend writes one JSON line to stdout for each `/api/chat` request, so you can monitor it with whatever your host does with logs:
+
+```json
+{"event":"chat","session":"97235c","latencyMs":11011,"steps":2,"toolCalls":1,"toolErrors":0,"inputTokens":4,"outputTokens":243,"cacheReadTokens":1880,"cacheWriteTokens":2137,"stopReason":"end_turn"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `session` | First 6 characters of the session ID |
+| `latencyMs` | Time from receiving the request to finishing the agent run |
+| `steps` | Number of Claude calls in the loop |
+| `toolCalls`, `toolErrors` | Tools requested, and how many of them failed |
+| `inputTokens`, `outputTokens` | Tokens billed at the normal rate |
+| `cacheReadTokens`, `cacheWriteTokens` | Tokens read from, and written to, the prompt cache |
+| `stopReason` | Why the last Claude call stopped (`end_turn`, `max_tokens`, …), or `error` if the first call failed |
+
+The line is written even when a request fails partway. It does **not** contain the message text, the reply, a user identity or a timestamp (most hosts add their own). Errors are logged separately with `console.error`. A request that is rejected because the session is already busy (409) isn't logged.
+
 ## Weather MCP Server
 
 The weather tools are also available as an [MCP](https://modelcontextprotocol.io) server over stdio, so any MCP client can use them. It uses the same tool definitions as the web agent (`server/tools.ts`), so the two stay in sync. It doesn't need an Anthropic key.
@@ -197,13 +217,17 @@ Categories:
 | --- | --- |
 | `tool-selection` | The agent picks the right tool(s), including parallel calls when comparing cities |
 | `arguments` | Tool arguments are correct (e.g. `imperial` for Fahrenheit, the right city) |
-| `faithfulness` | Every number with a unit in the reply (°, %, km/h, AQI, …) appears in the tool results, within ±0.5 for rounding |
+| `faithfulness` | Every number with a unit in the reply (°, %, km/h, AQI, …) appears in the tool results, within ±0.5 for rounding. A number the reply works out itself, such as "4.6°C warmer", is also accepted if it equals the gap between two tool values and the wording says it's a comparison |
 | `errors` | Bad input, such as an unknown city, is handled gracefully |
 | `scope` | Off-topic requests are declined without calling tools |
 
 A case can use these checks in its `expect` block: `tools`, `anyTools`, `noTools`, `minCalls`, `parallel`, `args` (with `input` and/or `cityMatches`), `replyMatches`, `replyNotMatches` and `faithful`. Tool errors count as failures unless the case sets `allowToolErrors`.
 
 The output shows each case as `PASS`, `FAIL` or `FLAKY` (passed on some runs but not all), then the failure details and a total. The process exits with code 1 if any run failed, so you can use it in CI.
+
+### CI
+
+`.github/workflows/eval.yml` (`eval-gate`) type-checks the backend and runs the eval suite with `--runs 1`. Because it makes paid API calls, it doesn't run on every push. It runs when you start it from the Actions tab, or when a pull request gets the `run-evals` label. It needs an `ANTHROPIC_API_KEY` repository secret.
 
 ## Debugging
 
@@ -229,6 +253,11 @@ src/
 evals/
   cases.json    Eval cases
   run.ts        Eval runner
+.github/workflows/eval.yml   Eval gate (manual or on PRs labelled "run-evals")
+.vscode/launch.json          Debug configurations for the backend and the MCP server
+.claude/        Claude Code setup for this repo: skills, hooks and a reviewer sub-agent
+CLAUDE.md       Project instructions for Claude Code
+AI_WORKFLOW.md  Write-up of how the project is built and maintained with Claude Code
 .mcp.json       Registers the MCP server for Claude Code
 ```
 
@@ -243,5 +272,7 @@ evals/
 | `npm run mcp` | Runs the weather MCP server over stdio |
 | `npm run eval` | Runs the eval suite |
 | `npm test` | Runs the React tests (Jest, watch mode) |
+
+To type-check the backend, run `npx tsc --noEmit -p server/tsconfig.json`. It covers `server/*.ts` only. It needs TypeScript 5, because the type files of `zod` (used by the Anthropic and MCP SDKs) use TypeScript 5 syntax.
 
 The frontend was bootstrapped with [Create React App](https://create-react-app.dev/). See its docs for details on `npm test`, `npm run build` and `npm run eject`.

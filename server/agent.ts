@@ -25,6 +25,18 @@ const SYSTEM_PROMPT = `You are a friendly, concise weather reporter.
 
 export class AgentBusyError extends Error {}
 
+// Per-request observability: filled by runAgent and handed to an optional callback (the API logs it, evals ignore it).
+export interface RunStats {
+    steps: number;
+    toolCalls: number;
+    toolErrors: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+    stopReason: string;
+}
+
 // In-memory conversation history per session. Use Redis/a database if you need persistence or multiple server instances.
 const sessions = new Map<string, Anthropic.MessageParam[]>();
 const busy = new Set<string>();
@@ -49,13 +61,15 @@ export function resetSession(sessionId: string) {
 // Read-only access to a session's history (used by evals to inspect tool calls and results).
 export const getSessionHistory = (sessionId: string) => sessions.get(sessionId);
 
-async function executeToolCall(block: Anthropic.ToolUseBlock): Promise<Anthropic.ToolResultBlockParam> {
+async function executeToolCall(block: Anthropic.ToolUseBlock, stats: RunStats): Promise<Anthropic.ToolResultBlockParam> {
+    stats.toolCalls++;
     try {
         const content = await runTool(block.name, block.input);
         return { type: "tool_result", tool_use_id: block.id, content };
     } catch (err) {
         // Report failures back to the model so it can recover instead of crashing the loop.
         const message = err instanceof Error ? err.message : String(err);
+        stats.toolErrors++;
         return { type: "tool_result", tool_use_id: block.id, content: message, is_error: true };
     }
 }
@@ -80,12 +94,21 @@ function withCacheMarker(history: Anthropic.MessageParam[]): Anthropic.MessagePa
     return [...history.slice(0, -1), { ...last, content: marked }];
 }
 
-export async function runAgent(sessionId: string, userMessage: string): Promise<string> {
+export async function runAgent(
+    sessionId: string,
+    userMessage: string,
+    onStats?: (stats: RunStats) => void,
+): Promise<string> {
     if (busy.has(sessionId)) throw new AgentBusyError("A request for this session is already in progress.");
     busy.add(sessionId);
 
     const history = getHistory(sessionId);
     const checkpoint = history.length;
+    const stats: RunStats = {
+        steps: 0, toolCalls: 0, toolErrors: 0,
+        inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+        stopReason: "error",
+    };
 
     try {
         history.push({ role: "user", content: userMessage });
@@ -99,13 +122,19 @@ export async function runAgent(sessionId: string, userMessage: string): Promise<
                 tools,
                 messages: withCacheMarker(history),
             });
+            stats.steps++;
+            stats.stopReason = res.stop_reason ?? "unknown";
+            stats.inputTokens += res.usage.input_tokens;
+            stats.outputTokens += res.usage.output_tokens;
+            stats.cacheReadTokens += res.usage.cache_read_input_tokens ?? 0;
+            stats.cacheWriteTokens += res.usage.cache_creation_input_tokens ?? 0;
             history.push({ role: "assistant", content: res.content });
 
             switch (res.stop_reason) {
                 case "tool_use": {
                     const calls = res.content.filter((b): b is Anthropic.ToolUseBlock => b.type === "tool_use");
                     // Run parallel tool calls concurrently and return all results in a single user message.
-                    const results = await Promise.all(calls.map(executeToolCall));
+                    const results = await Promise.all(calls.map((c) => executeToolCall(c, stats)));
                     history.push({ role: "user", content: results });
                     continue;
                 }
@@ -115,9 +144,15 @@ export async function runAgent(sessionId: string, userMessage: string): Promise<
                     return "Sorry, I can't help with that request. I can tell you about the weather anywhere in the world, though!";
                 }
                 case "max_tokens":
+                    // A reply cut off mid tool call would leave an unanswered tool_use in history and break every later request.
+                    if (res.content.some((b) => b.type === "tool_use") || !textOf(res)) history.length = checkpoint;
                     return (textOf(res) + "\n\n_(Response was cut off.)_").trim();
-                default:
-                    return textOf(res) || "I don't have an answer for that. Could you rephrase?";
+                default: {
+                    const text = textOf(res);
+                    // History must not keep an empty reply or an unanswered tool_use (e.g. from pause_turn); drop the turn.
+                    if (!text || res.content.some((b) => b.type === "tool_use")) history.length = checkpoint;
+                    return text || "I don't have an answer for that. Could you rephrase?";
+                }
             }
         }
 
@@ -128,5 +163,11 @@ export async function runAgent(sessionId: string, userMessage: string): Promise<
         throw err;
     } finally {
         busy.delete(sessionId);
+        try {
+            onStats?.(stats);
+        } catch (e) {
+            // Observability must never fail the request.
+            console.error(e);
+        }
     }
 }

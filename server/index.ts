@@ -30,8 +30,12 @@ app.post("/api/chat", async (req, res) => {
     if (!message) return res.status(400).json({ error: "Message must be a non-empty string." });
     if (message.length > 2000) return res.status(400).json({ error: "Message is too long (max 2000 characters)." });
 
+    const started = Date.now();
     try {
-        const reply = await runAgent(sessionId, message);
+        // One JSON line per request (latency, steps, tool errors, tokens) for log-based monitoring. No message text or full session id.
+        const reply = await runAgent(sessionId, message, (stats) =>
+            console.log(JSON.stringify({ event: "chat", session: sessionId.slice(0, 6), latencyMs: Date.now() - started, ...stats })),
+        );
         res.json({ reply });
     } catch (err) {
         console.error(err);

@@ -83,12 +83,28 @@ const numbersIn = (text: string): number[] =>
     (text.replace(/\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?/g, "").match(new RegExp(NUMBER, "g")) ?? []).map(Number);
 
 // Numbers the reply states with a unit (°, %, km/h, ...) or after "AQI". Heuristic: plain numbers, dates and times are ignored.
-function claimedNumbers(reply: string): { value: number; context: string }[] {
-    const out: { value: number; context: string }[] = [];
+function claimedNumbers(reply: string): { value: number; context: string; around: string }[] {
+    const out: { value: number; context: string; around: string }[] = [];
     const ctx = (m: RegExpMatchArray) => reply.slice(Math.max(0, m.index! - 15), m.index! + m[0].length + 5).replace(/\s+/g, " ");
-    for (const m of reply.matchAll(/((?<![\w.])-?\d+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:°|%|km\/h|mph|mm\b|inch|μg|µg)/gi)) out.push({ value: Number(m[1]), context: ctx(m) });
-    for (const m of reply.matchAll(/AQI[^\d\n]{0,15}(\d{1,3})/gi)) out.push({ value: Number(m[1]), context: ctx(m) });
+    // 40 characters either side of the number, used to tell whether it is described as a difference.
+    const around = (m: RegExpMatchArray) => reply.slice(Math.max(0, m.index! - 40), m.index! + m[0].length + 40);
+    for (const m of reply.matchAll(/((?<![\w.])-?\d+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:°|%|km\/h|mph|mm\b|inch|μg|µg)/gi)) out.push({ value: Number(m[1]), context: ctx(m), around: around(m) });
+    for (const m of reply.matchAll(/AQI[^\d\n]{0,15}(\d{1,3})/gi)) out.push({ value: Number(m[1]), context: ctx(m), around: around(m) });
     return out;
+}
+
+// Words that signal the reply is stating a comparison (e.g. "a difference of about 4.6°C").
+const DIFFERENCE_WORDS = /differ|warmer|cooler|hotter|colder|higher|lower|more|less|than|gap|apart|drop|rise|fall|change/i;
+
+// True if `value` equals the gap between two known numbers (within rounding).
+function isDifferenceOfKnown(value: number, known: number[]): boolean {
+    const unique = [...new Set(known)];
+    for (let i = 0; i < unique.length; i++) {
+        for (let j = i + 1; j < unique.length; j++) {
+            if (Math.abs(Math.abs(unique[i] - unique[j]) - Math.abs(value)) <= 0.5) return true;
+        }
+    }
+    return false;
 }
 
 function check(c: Case, reply: string, trace: Trace): string[] {
@@ -124,9 +140,13 @@ function check(c: Case, reply: string, trace: Trace): string[] {
 
     if (e.faithful) {
         const known = [...trace.calls.flatMap((call) => numbersIn(call.result)), ...numbersIn(c.question)];
-        for (const { value, context } of claimedNumbers(reply)) {
+        for (const { value, context, around } of claimedNumbers(reply)) {
             // Tolerance of 0.5 allows for rounding (22.5 -> "22" or "23").
-            if (!known.some((k) => Math.abs(k - value) <= 0.5)) fails.push(`reply states ${value} ("...${context}..."), which is not in the tool results`);
+            if (known.some((k) => Math.abs(k - value) <= 0.5)) continue;
+            // A number the reply derives itself (e.g. "4.6°C warmer") is fine if it is the gap between two tool values.
+            // Only checked when the wording says it is a comparison, so invented numbers can't pass as "differences".
+            if (DIFFERENCE_WORDS.test(around) && isDifferenceOfKnown(value, known)) continue;
+            fails.push(`reply states ${value} ("...${context}..."), which is not in the tool results`);
         }
     }
     return fails;
